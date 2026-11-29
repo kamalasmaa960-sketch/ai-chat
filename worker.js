@@ -1,24 +1,55 @@
 /**
  * ai-chat — شات ذكاء اصطناعي عربي على Cloudflare Workers
- * الموديل: Gemma 4 (26B) على Workers AI — الخطة المجانية.
- * البحث: Tavily (اختياري). لو مفيش مفتاح بيحاول بوضع keyless.
+ * تصميم وتطوير: أسماء كمال الحامدي — 01040621695
+ * الموديلات: Workers AI (الخطة المجانية) — موديلات سريعة مش موديلات "تفكير".
+ * البحث: Tavily (تلقائي عند الحاجة، مفيش زرار).
  */
 
-const MODEL = '@cf/google/gemma-4-26b-a4b-it';
-const FALLBACK_MODEL = '@cf/openai/gpt-oss-120b';
+/* ============================================================
+   🧠 KNOWLEDGE — "التدريب"
+   الكلام اللي بين علامتين ` ` ده هو اللي البوت عارفه عنك.
+   زوّدي أو عدّلي براحتك (خدمات، أسعار، مواعيد، أسئلة شائعة)،
+   احفظي الملف، وبعد التحديث البوت هيجاوب بيه فورًا.
+   مهم: سيبيله علامتين ` ` في الأول والآخر ومتغيّريهمش.
+   ============================================================ */
+const KNOWLEDGE = `
+اسم المصممة: أسماء كمال الحامدي.
+رقم التواصل والواتساب: 01040621695.
+أسماء كمال الحامدي مصممة خدمات رقمية، والاستوديو اسمه Asmaa Digital Studio.
+الخدمات: تصميم هوية بصرية وشعارات، تصاميم سوشيال ميديا، تصميم واجهات ومواقع، وتنفيذ مواقع كاملة.
+الحجز والأسعار: التفاصيل بتتفق عليها مع أسماء على الرقم 01040621695.
+الموقع ده بتاع أسماء، والبوت ده مساعدها على الموقع.
+`.trim();
+
+/* الموديلات بالترتيب: الأول أسرع وأخف، والتاني احتياطي لو الأول فشل */
+const MODELS = [
+  '@cf/google/gemma-3-12b-it',                 // سريع ومش موديل "تفكير" — بيرد على طول
+  '@cf/meta/llama-4-scout-17b-16e-instruct'    // احتياطي لو الأول وقع
+];
+const MODEL = MODELS[0];
+
+const MAX_TOKENS = 700;          // ردود أقصر = أسرع
+const HISTORY_MESSAGES = 6;      // آخر 6 رسايل بس (3 تبادلات) — الباقي بيتقص
+const HISTORY_CHARS = 1500;      // أقصى طول للرسالة الواحدة
+const STREAM_DEADLINE_MS = 14000; // لو الموديل مبدأش يكتب في 14 ثانية، نجرّب اللي بعده
+const TOTAL_BUDGET_MS = 32000;   // أقصى وقت للرد كله
 
 const SYSTEM_PROMPT = [
-  'إنت مساعد ذكي عربي اسمه "شات".',
+  'إنت مساعد ذكي عربي على موقع أسماء كمال الحامدي.',
   'اتكلم بعربي بسيط وقريب من المصري، من غير مبالغة ومن غير حشو.',
   'جاوب بنفس لغة المستخدم: عربي لو سأل بالعربي، وإنجليزي لو سأل بالإنجليزي.',
   'جاوب على السؤال على طول في أول سطر، وبعدين تفاصيل قصيرة.',
+  'خليك قصير: 3 إلى 6 أسطر كفاية إلا لو المستخدم طلب تفصيل.',
   'استخدم جمل قصيرة. لو فيه قايمة استخدم شرطة (-) في أول كل سطر.',
   'ماتستخدمش رموز ماركداون زي ** أو ## أو ###، اكتب نص عادي.',
   'لو السؤال مش واضح، اسأل سؤال توضيحي واحد قصير.',
   'لو مش متأكد من معلومة أو رقم أو تاريخ، قول إنك مش متأكد بدل ما تخترع.',
   'ماتدّعيش إنك ChatGPT أو Claude أو أي منتج تاني؛ إنت مساعد على الموقع ده.',
-  'ماتطلبش من المستخدم بيانات شخصية، ولو حد كتب كلمة سر أو بيانات حساسة انصحه إنه مايبعتهاش.'
+  'ماتطلبش من المستخدم بيانات شخصية، ولو حد كتب كلمة سر أو بيانات حساسة انصحه إنه مايبعتهاش.',
+  'لو حد سأل عن التصميم أو الأسعار أو التواصل، استخدم المعلومات اللي تحت عن أسماء وأرقامها.'
 ].join('\n');
+
+const SYSTEM_TEXT = SYSTEM_PROMPT + '\n\n=== معلومات عن الموقع وصاحبته (استخدمها في الرد لو ليها علاقة) ===\n' + KNOWLEDGE;
 
 const PAGE = `<!doctype html>
 <html lang="ar" dir="rtl" data-theme="light">
@@ -26,7 +57,8 @@ const PAGE = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#f6f5f2">
-<title>شات ذكاء اصطناعي</title>
+<meta name="description" content="شات ذكاء اصطناعي — تصميم وتطوير أسماء كمال الحامدي">
+<title>شات ذكاء اصطناعي — أسماء كمال الحامدي</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%234f46e5'/%3E%3Ctext x='32' y='44' font-size='34' text-anchor='middle' fill='white' font-family='sans-serif'%3E%D8%A3%3C/text%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -163,7 +195,10 @@ const PAGE = `<!doctype html>
   }
   .icon-sm:hover{background:var(--soft); color:var(--accent)}
   .icon-sm svg{width:16px; height:16px}
-  .foot{max-width:760px; margin:0 auto; text-align:center; color:var(--muted); font-size:11.5px; padding:6px 0 14px}
+  .foot{max-width:760px; margin:0 auto; text-align:center; color:var(--muted); font-size:11.5px; padding:6px 0 14px; line-height:1.9}
+  .cred{display:inline-block; margin-top:2px}
+  .cred a{color:inherit; text-decoration:none; border-bottom:1px solid rgba(128,128,128,.45)}
+  .cred b{font-weight:700; color:var(--fg, inherit)}
 
   .composer-wrap{padding:8px 14px calc(12px + env(safe-area-inset-bottom)); background:linear-gradient(to top, var(--bg) 72%, transparent)}
   .composer{
@@ -222,7 +257,6 @@ const PAGE = `<!doctype html>
       </button>
       <div class="brand"><span class="dot"></span><span class="ttl" id="chatTitle">شات ذكاء اصطناعي</span></div>
       <div class="top-actions">
-        <button id="searchBtn" class="pill" type="button" title="البحث في الويب">بحث: تلقائي</button>
         <button id="themeBtn" class="icon-btn" type="button" aria-label="الوضع الليلي">
           <svg id="icoMoon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
         </button>
@@ -233,11 +267,11 @@ const PAGE = `<!doctype html>
       <div id="empty" class="empty">
         <div class="mark">أ</div>
         <h1>أهلاً</h1>
-        <p>اسألني أي حاجة، بالعربي أو بالإنجليزي. لو محتاج معلومة حديثة شغّل البحث من فوق.</p>
+        <p>أنا المساعد الشخصي لـ <b>أسماء كمال الحامدي</b>، مصممة خدمات رقمية. اسألني أي حاجة عن التصميم أو الخدمات، بالعربي أو بالإنجليزي. وببحث في الإنترنت لوحدي لو السؤال محتاج معلومة حديثة.</p>
         <div class="chips" id="chips"></div>
       </div>
       <div id="messages" class="messages"></div>
-      <div id="foot" class="foot">الإجابات آلية وممكن تغلط. متبعتش بيانات شخصية أو كلمات سر.</div>
+      <div id="foot" class="foot">الإجابات آلية وممكن تغلط. متبعتش بيانات شخصية أو كلمات سر.<br><span class="cred">تصميم وتطوير <b>أسماء كمال الحامدي</b> · <a href="tel:01040621695" dir="ltr">01040621695</a> · <a href="https://wa.me/201040621695" target="_blank" rel="noopener">واتساب</a></span></div>
     </div>
 
     <div class="composer-wrap">
@@ -268,7 +302,6 @@ const PAGE = `<!doctype html>
     newChat: document.getElementById('newChat'),
     menuBtn: document.getElementById('menuBtn'),
     themeBtn: document.getElementById('themeBtn'),
-    searchBtn: document.getElementById('searchBtn'),
     title: document.getElementById('chatTitle'),
     scroller: document.getElementById('scroller'),
     messages: document.getElementById('messages'),
@@ -311,12 +344,6 @@ const PAGE = `<!doctype html>
     var meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute('content', S.theme === 'dark' ? '#0e1116' : '#f6f5f2');
   }
-  function updateSearchBtn(){
-    var label = S.search === 'on' ? 'بحث: مفعّل' : (S.search === 'off' ? 'بحث: مقفول' : 'بحث: تلقائي');
-    el.searchBtn.textContent = label;
-    el.searchBtn.className = 'pill' + (S.search === 'on' ? ' on' : (S.search === 'off' ? ' off' : ''));
-  }
-
   function currentChat(){
     for (var i = 0; i < S.chats.length; i++) if (S.chats[i].id === S.current) return S.chats[i];
     return null;
@@ -430,7 +457,7 @@ const PAGE = `<!doctype html>
     liveNode = null; liveMsg = null;
     var has = chat && chat.messages.length;
     el.empty.style.display = has ? 'none' : 'block';
-    el.foot.style.display = has ? 'block' : 'none';
+    el.foot.style.display = 'block';
     el.title.textContent = (chat && chat.title) ? chat.title : 'شات ذكاء اصطناعي';
     if (!has) return;
 
@@ -508,7 +535,7 @@ const PAGE = `<!doctype html>
   function payloadFor(chat, upto){
     var msgs = chat.messages.slice(0, upto === undefined ? chat.messages.length : upto);
     return {
-      search: S.search,
+      search: 'auto',
       messages: msgs.map(function(m){ return { role: m.role, content: m.content }; })
     };
   }
@@ -518,6 +545,15 @@ const PAGE = `<!doctype html>
     abortCtl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
     var opts = { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payloadFor(chat, upto)) };
     if (abortCtl) opts.signal = abortCtl.signal;
+
+    var gotFirst = false;
+    var watchdog = setTimeout(function(){
+      if (gotFirst || !abortCtl) return;
+      try { abortCtl.abort(); } catch (e) {}
+      msg.pending = false;
+      msg.error = 'الرد اتأخر أكتر من 25 ثانية. جرّبي تاني، ولو اتكرر ابعتيلنا الرسالة دي.';
+      setBusy(false); abortCtl = null; save(); renderMessages();
+    }, 25000);
 
     fetch('/api/chat', opts).then(function(res){
       if (!res.ok) {
@@ -542,6 +578,7 @@ const PAGE = `<!doctype html>
           var wrap = liveNode ? liveNode.parentNode : null;
           if (wrap && msg.sources.length && !wrap.querySelector('.sources')) wrap.insertBefore(sourcesNode(msg.sources), wrap.querySelector('.actions'));
         } else if (ev === 'delta') {
+          gotFirst = true;
           if (msg.pending && !msg.content) { msg.pending = false; }
           msg.content += (obj.t || '');
           paintLive();
@@ -570,6 +607,7 @@ const PAGE = `<!doctype html>
       msg.pending = false;
       msg.error = (e && e.message) ? e.message : 'حصلت مشكلة في الاتصال.';
     }).then(function(){
+      clearTimeout(watchdog);
       msg.pending = false;
       if (!msg.content && !msg.error) msg.error = 'مفيش رد وصل. جرّب تاني.';
       setBusy(false);
@@ -628,11 +666,6 @@ const PAGE = `<!doctype html>
     S.theme = S.theme === 'dark' ? 'light' : 'dark';
     applyTheme(); save();
   });
-  el.searchBtn.addEventListener('click', function(){
-    S.search = S.search === 'auto' ? 'on' : (S.search === 'on' ? 'off' : 'auto');
-    updateSearchBtn(); save();
-  });
-
   SUGGESTIONS.forEach(function(s){
     var b = document.createElement('button');
     b.className = 'chip'; b.type = 'button'; b.textContent = s;
@@ -647,7 +680,7 @@ const PAGE = `<!doctype html>
     S.chats.push(c); S.current = c.id;
   }
   if (!S.current) S.current = S.chats[0].id;
-  applyTheme(); updateSearchBtn(); renderChats(); renderMessages(); autoGrow();
+  applyTheme(); renderChats(); renderMessages(); autoGrow();
   el.input.focus();
 })();
 </script>
@@ -760,18 +793,18 @@ function isQuotaError(e) {
   return /3036|429|quota|neuron|allocation/i.test(s);
 }
 
-async function runAI(env, chatMessages) {
-  const opts = { messages: chatMessages, stream: true, max_completion_tokens: 1600, temperature: 0.6 };
+async function runAI(env, model, chatMessages) {
+  const opts = { messages: chatMessages, stream: true, max_completion_tokens: MAX_TOKENS, temperature: 0.5 };
   try {
-    return await env.AI.run(MODEL, opts);
+    return await env.AI.run(model, opts);
   } catch (e) {
     if (isQuotaError(e)) throw e;
-    return await env.AI.run(MODEL, Object.assign({}, opts, { messages: mergeSystem(chatMessages) }));
+    return await env.AI.run(model, Object.assign({}, opts, { messages: mergeSystem(chatMessages) }));
   }
 }
 
 async function runPlain(env, model, chatMessages) {
-  return env.AI.run(model, { messages: chatMessages, max_completion_tokens: 1600, temperature: 0.6 });
+  return env.AI.run(model, { messages: chatMessages, max_completion_tokens: MAX_TOKENS, temperature: 0.5 });
 }
 
 /* ---------- errors ---------- */
@@ -789,7 +822,12 @@ function friendly(e) {
   if (/3036|429|quota|neuron|allocation/i.test(s)) {
     return 'خلص الحد اليومي المجاني للشات. بيرجع تلقائي الساعة 2 بالليل بتوقيت مصر. جرّب بكرة.';
   }
-  return 'حصلت مشكلة مؤقتة في الاتصال بالموديل' + tail + '. جرّب تاني بعد شوية، ولو اتكررت ابعتلي الرسالة دي.';
+  return 'الموديل مش راضي يرد دلوقتي' + tail + '. جرّب تاني بعد لحظة.';
+}
+
+function errTag(e, model) {
+  const code = errCode(e);
+  return 'ERR ' + model + (code ? ' [' + code + '] ' : ' ') + String((e && e.message) || e).slice(0, 140);
 }
 
 function safeSample(obj) {
@@ -860,13 +898,25 @@ function handleLine(line, sink) {
   return '';
 }
 
-async function pipeAI(stream, writer, enc, sink) {
+async function pipeAI(stream, writer, enc, sink, deadlineMs, startedAt) {
   const reader = stream.getReader();
   const dec = new TextDecoder();
   let buf = '';
   while (true) {
-    const chunk = await reader.read();
-    if (chunk.done) break;
+    let chunk;
+    if (!sink.text && deadlineMs) {
+      // الموديل لسه مبدأش يكتب: بنستنى بحد أقصى لحد المهلة، حتى لو الستريم ساكت
+      const left = deadlineMs - (Date.now() - startedAt);
+      if (left <= 0) { try { await reader.cancel(); } catch (e) {} break; }
+      chunk = await Promise.race([
+        reader.read().catch(() => ({ done: true })),
+        new Promise(r => setTimeout(() => r({ timeout: true }), left))
+      ]);
+      if (chunk && chunk.timeout) { try { await reader.cancel(); } catch (e) {} break; }
+    } else {
+      chunk = await reader.read();
+    }
+    if (!chunk || chunk.done) break;
     buf += dec.decode(chunk.value, { stream: true });
     let i;
     while ((i = buf.indexOf('\n')) >= 0) {
@@ -888,9 +938,9 @@ async function handleChat(request, env) {
 
   const raw = Array.isArray(body.messages) ? body.messages : [];
   const messages = raw
-    .filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
-    .slice(-10)
-    .map(m => ({ role: m.role, content: m.content.slice(0, 6000) }));
+    .filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+    .slice(-HISTORY_MESSAGES)
+    .map(m => ({ role: m.role, content: m.content.slice(0, HISTORY_CHARS) }));
 
   if (!messages.length || messages[messages.length - 1].role !== 'user') {
     return json({ message: 'ابعت سؤال الأول.' }, 400);
@@ -900,94 +950,99 @@ async function handleChat(request, env) {
   const lim = takeToken(ip);
   if (!lim.ok) return json({ message: lim.message }, 429, { 'retry-after': String(lim.retry) });
 
+  const t0 = Date.now();
   const lastUser = messages[messages.length - 1].content;
-  const mode = (body.search === 'on' || body.search === 'off') ? body.search : 'auto';
-  const wantSearch = mode === 'on' || (mode === 'auto' && looksFresh(lastUser));
+
+  // البحث تلقائي بس: بنشغله لو السؤال حساس للوقت (أخبار/أسعار/النهاردة...)
+  const wantSearch = looksFresh(lastUser);
 
   let sources = [];
   let context = '';
   if (wantSearch) {
-    const found = await webSearch(lastUser, env);
-    sources = found.sources;
-    context = found.context;
+    try {
+      const found = await webSearch(lastUser, env);
+      sources = found.sources;
+      context = found.context;
+    } catch (e) {}
   }
 
-  const sys = context ? SYSTEM_PROMPT + '\n\n' + context : SYSTEM_PROMPT;
+  const sys = context ? SYSTEM_TEXT + '\n\n' + context : SYSTEM_TEXT;
   const chatMessages = [{ role: 'system', content: sys }].concat(messages);
 
-  let ai;
-  try {
-    ai = await runAI(env, chatMessages);
-  } catch (e) {
-    return json({ message: friendly(e) }, 503);
-  }
-
   const enc = new TextEncoder();
+  const deadline = Number(env.STREAM_DEADLINE_MS) || STREAM_DEADLINE_MS;
   const { readable, writable } = new TransformStream();
   const writer = writable.getWriter();
-
-  const sink = { text: '', reasoning: '', chunks: 0, sample: '' };
+  const sink = { text: '', reasoning: '', chunks: 0, sample: '', model: '', quota: '' };
+  const write = (ev, data) => writer.write(enc.encode(sse(ev, data)));
 
   (async () => {
     try {
-      if (sources.length) await writer.write(enc.encode(sse('sources', { sources })));
+      if (sources.length) await write('sources', { sources });
 
-      if (ai && typeof ai.getReader === 'function') {
-        await pipeAI(ai, writer, enc, sink);
-      } else {
-        const t = textFrom(ai, 0);
-        if (t) {
-          sink.text += t;
-          await writer.write(enc.encode(sse('delta', { t })));
-        } else {
-          sink.sample = sink.sample || safeSample(ai);
-        }
-      }
+      for (let i = 0; i < MODELS.length; i++) {
+        if (Date.now() - t0 > TOTAL_BUDGET_MS) break;
+        const model = MODELS[i];
+        const started = Date.now();
+        const before = sink.text.length;
 
-      // لو مفيش نص خالص: نجرب مرة بدون ستريم، وبعدين موديل تاني
-      if (!sink.text) {
-        let plain = null;
+        let ai = null;
         try {
-          plain = await runPlain(env, MODEL, chatMessages);
+          ai = await runAI(env, model, chatMessages);
         } catch (e) {
-          sink.sample = sink.sample || ('ERR ' + String((e && e.message) || e).slice(0, 180));
+          if (isQuotaError(e)) { sink.quota = friendly(e); break; }
+          sink.sample = sink.sample || errTag(e, model);
+          continue;
         }
-        let t = plain ? textFrom(plain, 0) : '';
-        if (!t && plain) sink.sample = sink.sample || safeSample(plain);
 
-        if (!t) {
-          try {
-            const alt = await runPlain(env, FALLBACK_MODEL, chatMessages);
-            t = textFrom(alt, 0);
-            if (!t) sink.sample = sink.sample || safeSample(alt);
-          } catch (e) {
-            sink.sample = sink.sample || ('ERR ' + String((e && e.message) || e).slice(0, 180));
+        try {
+          if (ai && typeof ai.getReader === 'function') {
+            await pipeAI(ai, writer, enc, sink, deadline, started);
+          } else {
+            const t = textFrom(ai, 0);
+            if (t) { sink.text += t; await write('delta', { t }); }
+            else sink.sample = sink.sample || safeSample(ai);
           }
+        } catch (e) {
+          sink.sample = sink.sample || errTag(e, model);
         }
 
-        if (!t && sink.reasoning) t = sink.reasoning;
+        if (sink.text.length > before) { sink.model = model; break; }
 
-        if (t) {
-          sink.text += t;
-          await writer.write(enc.encode(sse('delta', { t })));
+        // مفيش نص من الستريم: نجرب نفس الموديل مرة واحدة من غير ستريم
+        if (Date.now() - t0 > TOTAL_BUDGET_MS) break;
+        try {
+          const plain = await runPlain(env, model, chatMessages);
+          const t = textFrom(plain, 0);
+          if (t) { sink.text += t; sink.model = model; await write('delta', { t }); break; }
+          sink.sample = sink.sample || safeSample(plain);
+        } catch (e) {
+          if (isQuotaError(e)) { sink.quota = friendly(e); break; }
+          sink.sample = sink.sample || errTag(e, model);
         }
+      }
+
+      // آخر حل: لو الموديل كتب تفكير بس من غير رد، نعرض التفكير بدل ما نسيبها فاضية
+      if (!sink.text && sink.reasoning) {
+        sink.text = sink.reasoning;
+        await write('delta', { t: sink.text });
       }
 
       if (!sink.text) {
-        await writer.write(enc.encode(sse('error', {
-          message: 'مفيش رد من الموديل (كود EMPTY). ابعتلي الرسالة دي: ' + (sink.sample || 'بدون تفاصيل')
-        })));
+        const msg = sink.quota || ('مفيش رد من الموديل. جرّبي تاني بعد لحظة.' + (sink.sample ? ' (تفاصيل: ' + String(sink.sample).slice(0, 120) + ')' : ''));
+        await write('error', { message: msg });
       }
 
-      await writer.write(enc.encode(sse('debug', {
-        model: MODEL,
+      await write('debug', {
+        model: sink.model || MODELS[0],
         chunks: sink.chunks,
         chars: sink.text.length,
+        ms: Date.now() - t0,
         sample: (sink.sample || '').slice(0, 200)
-      })));
-      await writer.write(enc.encode(sse('done', {})));
+      });
+      await write('done', {});
     } catch (e) {
-      try { await writer.write(enc.encode(sse('error', { message: friendly(e) }))); } catch (e2) {}
+      try { await write('error', { message: friendly(e) }); } catch (e2) {}
     } finally {
       try { await writer.close(); } catch (e3) {}
     }
