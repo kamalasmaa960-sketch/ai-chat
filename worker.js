@@ -28,9 +28,11 @@ const MODELS = [
 ];
 const MODEL = MODELS[0];
 
-const MAX_TOKENS = 700;          // ردود أقصر = أسرع
+const MAX_TOKENS = 700;          // ردود عادية قصيرة = أسرع
+const CODE_MAX_TOKENS = 2600;    // لو الطلب كود/موقع، بنسمح برد أطول
 const HISTORY_MESSAGES = 6;      // آخر 6 رسايل بس (3 تبادلات) — الباقي بيتقص
 const HISTORY_CHARS = 1500;      // أقصى طول للرسالة الواحدة
+const HISTORY_CHARS_CODE = 4000; // في محادثة كود بنحتفظ بالكود القديم
 const STREAM_DEADLINE_MS = 14000; // لو الموديل مبدأش يكتب في 14 ثانية، نجرّب اللي بعده
 const TOTAL_BUDGET_MS = 32000;   // أقصى وقت للرد كله
 
@@ -46,7 +48,10 @@ const SYSTEM_PROMPT = [
   'لو مش متأكد من معلومة أو رقم أو تاريخ، قول إنك مش متأكد بدل ما تخترع.',
   'ماتدّعيش إنك ChatGPT أو Claude أو أي منتج تاني؛ إنت مساعد على الموقع ده.',
   'ماتطلبش من المستخدم بيانات شخصية، ولو حد كتب كلمة سر أو بيانات حساسة انصحه إنه مايبعتهاش.',
-  'لو حد سأل عن التصميم أو الأسعار أو التواصل، استخدم المعلومات اللي تحت عن أسماء وأرقامها.'
+  'إنت مساعد عام وشاطر في البرمجة كمان. لو المستخدم طلب كود أو موقع أو صفحة أو وظيفة أو تطبيق، اكتب الكود كامل وجاهز للتشغيل من غير ما تختصره أو تقول إنك مش بتكتب كود.',
+  'اكتب الكود جوه بلوك بثلاث علامات ``` وحط اسم اللغة في أول سطر (html أو css أو js أو python...). حط شرح قصير قبل الكود وبعده بس.',
+  'لو الطلب كبير، ابدأ بنسخة كاملة شغالة (ملف واحد لو ينفع) وبعدها اقترح تحسينات. ماتسيبش مكان ناقص بـ "..." أو "هنا تكمل".',
+  'ماتقولش للمستخدم "تواصل معايا" ولا تحوّله لرقم التواصل غير لو سأل هو عن الأسعار أو الحجز أو التواصل مع أسماء.'
 ].join('\n');
 
 const SYSTEM_TEXT = SYSTEM_PROMPT + '\n\n=== معلومات عن الموقع وصاحبته (استخدمها في الرد لو ليها علاقة) ===\n' + KNOWLEDGE;
@@ -171,6 +176,16 @@ const PAGE = `<!doctype html>
   }
   .msg.user .avatar{display:none}
   .bot-body{white-space:pre-wrap; word-wrap:break-word; line-height:1.95; font-size:15.2px; min-height:22px}
+  .code-wrap{direction:ltr; text-align:left; margin:10px 0; border:1px solid var(--line); border-radius:12px; overflow:hidden; background:var(--panel)}
+  .code-head{display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 10px;
+    background:rgba(127,127,127,.12); font-size:11.5px; color:var(--muted); direction:ltr}
+  .code-head .lang{font-family:ui-monospace,SFMono-Regular,Menlo,monospace; letter-spacing:.05em}
+  .code-copy{border:1px solid var(--line); background:transparent; color:inherit; font-size:11.5px;
+    padding:3px 9px; border-radius:7px; cursor:pointer; font-family:inherit}
+  .code-copy:hover{background:rgba(127,127,127,.16)}
+  .code-wrap pre{margin:0; padding:12px; overflow:auto; max-height:460px; direction:ltr; text-align:left}
+  .code-wrap code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12.8px;
+    line-height:1.65; white-space:pre; color:var(--fg)}
   .caret{display:inline-block; width:7px; height:16px; background:var(--accent); border-radius:2px;
     margin-inline-start:3px; animation:blink 1s steps(1) infinite; vertical-align:-2px}
   @keyframes blink{50%{opacity:0}}
@@ -491,7 +506,7 @@ const PAGE = `<!doctype html>
     else if (m.pending && !m.content) {
       body.innerHTML = '<div class="typing"><i></i><i></i><i></i></div>';
     } else {
-      body.textContent = m.content || '';
+      renderRich(body, m.content || '');
     }
     wrap.appendChild(body);
     if (m.sources && m.sources.length) wrap.appendChild(sourcesNode(m.sources));
@@ -499,6 +514,52 @@ const PAGE = `<!doctype html>
     row.appendChild(av); row.appendChild(wrap);
     if (m.pending) { liveNode = body; liveMsg = m; }
     return row;
+  }
+
+  function codeBlock(lang, code){
+    var wrap = document.createElement('div');
+    wrap.className = 'code-wrap';
+    var head = document.createElement('div');
+    head.className = 'code-head';
+    var l = document.createElement('span');
+    l.className = 'lang';
+    l.textContent = (lang || 'code').toLowerCase();
+    var cp = document.createElement('button');
+    cp.type = 'button'; cp.className = 'code-copy'; cp.textContent = 'نسخ';
+    cp.addEventListener('click', function(){
+      copyText(code).then(function(){
+        cp.textContent = 'تم النسخ';
+        setTimeout(function(){ cp.textContent = 'نسخ'; }, 1600);
+      });
+    });
+    head.appendChild(l); head.appendChild(cp);
+    var pre = document.createElement('pre');
+    var cd = document.createElement('code');
+    cd.textContent = code;
+    pre.appendChild(cd);
+    wrap.appendChild(head); wrap.appendChild(pre);
+    return wrap;
+  }
+
+  function renderRich(node, text){
+    node.textContent = '';
+    var parts = String(text || '').split('\`\`\`');
+    for (var i = 0; i < parts.length; i++) {
+      if (i % 2 === 1) {
+        var seg = parts[i];
+        var nl = seg.indexOf('\\n');
+        var lang = '', code = seg;
+        if (nl >= 0) { lang = seg.slice(0, nl).trim(); code = seg.slice(nl + 1); }
+        node.appendChild(codeBlock(lang, code.replace(/\\s+$/, '')));
+      } else {
+        var t = parts[i];
+        if (!t || !t.trim()) continue;
+        var d = document.createElement('div');
+        d.className = 'txt';
+        d.textContent = t.replace(/^\\n+/, '').replace(/\\n+$/, '');
+        node.appendChild(d);
+      }
+    }
   }
 
   function paintLive(){
@@ -736,6 +797,20 @@ function looksFresh(text) {
   return false;
 }
 
+const CODE_WORDS = [
+  'كود', 'برمج', 'برمجة', 'برنامج', 'سكريبت', 'دالة', 'فانكشن', 'وظيفة', 'api', 'باك اند',
+  'موقع', 'صفحة', 'واجهة', 'تطبيق', 'بوت', 'لعبة', 'قاعدة بيانات',
+  'html', 'css', 'javascript', 'js', 'python', 'php', 'react', 'sql', 'tailwind', 'node',
+  'worker', 'code', 'website', 'landing', 'function', 'script', 'app', 'design system'
+];
+
+function looksLikeCode(text) {
+  const t = String(text || '').toLowerCase();
+  if (t.indexOf('```') >= 0) return true;
+  for (let i = 0; i < CODE_WORDS.length; i++) if (t.includes(CODE_WORDS[i])) return true;
+  return false;
+}
+
 async function webSearch(query, env) {
   const headers = { 'content-type': 'application/json' };
   if (env.TAVILY_API_KEY) headers['authorization'] = 'Bearer ' + env.TAVILY_API_KEY;
@@ -793,8 +868,8 @@ function isQuotaError(e) {
   return /3036|429|quota|neuron|allocation/i.test(s);
 }
 
-async function runAI(env, model, chatMessages) {
-  const opts = { messages: chatMessages, stream: true, max_completion_tokens: MAX_TOKENS, temperature: 0.5 };
+async function runAI(env, model, chatMessages, maxTokens) {
+  const opts = { messages: chatMessages, stream: true, max_completion_tokens: maxTokens || MAX_TOKENS, temperature: 0.5 };
   try {
     return await env.AI.run(model, opts);
   } catch (e) {
@@ -803,8 +878,8 @@ async function runAI(env, model, chatMessages) {
   }
 }
 
-async function runPlain(env, model, chatMessages) {
-  return env.AI.run(model, { messages: chatMessages, max_completion_tokens: MAX_TOKENS, temperature: 0.5 });
+async function runPlain(env, model, chatMessages, maxTokens) {
+  return env.AI.run(model, { messages: chatMessages, max_completion_tokens: maxTokens || MAX_TOKENS, temperature: 0.5 });
 }
 
 /* ---------- errors ---------- */
@@ -937,10 +1012,15 @@ async function handleChat(request, env) {
   try { body = await request.json(); } catch (e) { return json({ message: 'الطلب مش مظبوط.' }, 400); }
 
   const raw = Array.isArray(body.messages) ? body.messages : [];
-  const messages = raw
-    .filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+  const clean = raw.filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim());
+  const lastRaw = clean.length ? clean[clean.length - 1].content : '';
+  const recent = clean.slice(-4).map(m => m.content).join('\n');
+  const wantsCode = looksLikeCode(lastRaw) || recent.indexOf('```') >= 0;
+  const maxTokens = wantsCode ? CODE_MAX_TOKENS : MAX_TOKENS;
+  const histChars = wantsCode ? HISTORY_CHARS_CODE : HISTORY_CHARS;
+  const messages = clean
     .slice(-HISTORY_MESSAGES)
-    .map(m => ({ role: m.role, content: m.content.slice(0, HISTORY_CHARS) }));
+    .map(m => ({ role: m.role, content: m.content.slice(0, histChars) }));
 
   if (!messages.length || messages[messages.length - 1].role !== 'user') {
     return json({ message: 'ابعت سؤال الأول.' }, 400);
@@ -988,7 +1068,7 @@ async function handleChat(request, env) {
 
         let ai = null;
         try {
-          ai = await runAI(env, model, chatMessages);
+          ai = await runAI(env, model, chatMessages, maxTokens);
         } catch (e) {
           if (isQuotaError(e)) { sink.quota = friendly(e); break; }
           sink.sample = sink.sample || errTag(e, model);
@@ -1012,7 +1092,7 @@ async function handleChat(request, env) {
         // مفيش نص من الستريم: نجرب نفس الموديل مرة واحدة من غير ستريم
         if (Date.now() - t0 > TOTAL_BUDGET_MS) break;
         try {
-          const plain = await runPlain(env, model, chatMessages);
+          const plain = await runPlain(env, model, chatMessages, maxTokens);
           const t = textFrom(plain, 0);
           if (t) { sink.text += t; sink.model = model; await write('delta', { t }); break; }
           sink.sample = sink.sample || safeSample(plain);
